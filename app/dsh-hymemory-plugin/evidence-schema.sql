@@ -96,4 +96,9 @@ CREATE TABLE IF NOT EXISTS history_episodes (
     text TEXT NOT NULL,valid_from TEXT NOT NULL,valid_to TEXT,supersedes TEXT,created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS history_episode_owner ON history_episodes(namespace,created_at);
+CREATE TABLE IF NOT EXISTS shared_memory_sessions (
+    origin_namespace TEXT NOT NULL,session_namespace TEXT NOT NULL,session_id TEXT NOT NULL,
+    origin_version INTEGER NOT NULL,proof_json TEXT NOT NULL,
+    PRIMARY KEY(origin_namespace,session_namespace,session_id)
+);
 PRAGMA user_version=4;

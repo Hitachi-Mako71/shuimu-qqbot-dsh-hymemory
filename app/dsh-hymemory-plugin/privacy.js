@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { qqIdentity, memoryNamespace } from './identity.js';
 import {personaSessionId,personaPolicy} from './persona-policy.js';
+import {assertPoolProof,sharedSessionEpoch} from './shared-memory.js';
 
 let seenAuthority = false;
 export function privacyState(identity) {
@@ -29,10 +30,11 @@ export function assertPrivacyContext(context) {
   if (!context?.identity) return;
   const state = privacyState(context.identity);
   if (state.version !== (context.privacyVersion || 0) || (context.inboundIds || []).some(id => state.sources.has(id))) throw Error('QQPrivacyContextExpired');
+  if(context.poolProof)assertPoolProof(context.identity,context.poolProof);
 }
 export function privacySessionId(key, identity, current) {
   current=personaSessionId(current);
-  const version = privacyState(identity).version;
+  const version = sharedSessionEpoch(identity,current)||privacyState(identity).version;
   if (!version) return current;
   const namespace=memoryNamespace(identity);
   const db=new DatabaseSync(path.join(process.env.QQBOT_EVIDENCE_DIR || 'data/evidence','qq-evidence.sqlite3'));
@@ -51,6 +53,7 @@ export async function retireQQPrivacySession(manager, identity) {
   if (!current) return;
   const state = privacyState(identity);
   if ((current.agent?.[Symbol.for('qqbot.evidence')]?.privacyVersion || 0) === state.version
+    && !sharedSessionEpoch(identity,current.agent.id)
     && (current.agent?.[Symbol.for('qqbot.persona.revision')]||'')===(personaPolicy().revision||'')) return;
   const key = manager.sessionKey(identity.scope, identity.peerId);
   manager.sessions.delete(key);

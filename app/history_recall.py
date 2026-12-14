@@ -56,11 +56,11 @@ class HistoryRecall:
         with self.ledger.write_guard(namespace,state['version'],ids):
             return dict(sources=[self._source(r,maximum=2000) for r in rows],privacy_version=state['version'])
 
-    def search(self,namespace,query,*,current_message_id,semantic=(),from_time=None,to_time=None,actor_id=None):
+    def search(self,namespace,query,*,current_message_id,semantic=(),from_time=None,to_time=None,actor_id=None,before_sequence=None):
         if not isinstance(query,str) or not query.strip() or len(query)>1000:raise ValueError('Bounded query required')
         state,blocked=self._state(namespace)
         with self.queue.connection() as db:
-            current=db.execute("SELECT seq FROM evidence_events WHERE namespace=? AND platform_message_id=? AND role='user'",(namespace,current_message_id)).fetchone()
+            current={'seq':before_sequence} if isinstance(before_sequence,int) and before_sequence>0 else db.execute("SELECT seq FROM evidence_events WHERE namespace=? AND platform_message_id=? AND role='user'",(namespace,current_message_id)).fetchone()
             if current is None:return dict(sources=[],episodes=[],coverage=dict(claim='available-records-only',reason='no-current-source'),privacy_version=state['version'])
             rows=[dict(r) for r in db.execute('SELECT * FROM evidence_events WHERE namespace=? AND seq<? ORDER BY seq DESC LIMIT 5000',(namespace,current['seq']))]
         # The scan is bounded by rows and text bytes. Never load the entire archive into the model.

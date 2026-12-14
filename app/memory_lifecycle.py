@@ -275,6 +275,7 @@ class MemoryLifecycle:
             self.queue.cancel_sources(namespace,operation['plan']['source_ids'])
             self.cancel_legacy(operation)
             adapter.delete(operation)
+            self.retire_shared_dependents(operation)
             self.retire_caches(namespace)
             self.sanitize_exports(operation)
             if operation['mode']=='erase':
@@ -294,6 +295,40 @@ class MemoryLifecycle:
 
     def status(self, namespace):
         return dict(**self.ledger.state(namespace),operations=[dict(id=r['id'],mode=r['mode'],status=r['status'],error=r['error']) for r in self.ledger.operations(namespace)])
+
+    def retire_shared_dependents(self, operation):
+        # Services are stopped by apply(); only recorded derived sessions are removed.
+        with self.queue.connection() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='shared_memory_sessions'").fetchone():return
+            rows=db.execute('SELECT DISTINCT session_namespace,session_id FROM shared_memory_sessions WHERE origin_namespace=?',(operation['namespace'],)).fetchall()
+            owners={r[0] for r in db.execute('SELECT DISTINCT app_id FROM evidence_events WHERE namespace=?',(operation['namespace'],))}
+            sessions=[]
+            for row in rows:
+                if not SAFE_ID.fullmatch(row['session_id']) or not re.fullmatch(r'qq-[a-f0-9]{64}',row['session_namespace']):raise PrivacyBlocked('Invalid shared session reference')
+                targets={r[0] for r in db.execute('SELECT DISTINCT app_id FROM evidence_events WHERE namespace=?',(row['session_namespace'],))}
+                if len(owners)!=1 or not targets or targets!=owners:raise PrivacyBlocked('Shared session owner mismatch')
+                sessions.append(row['session_id'])
+        for root in (self.data/'sessions',self.dsh_home/'sessions'):
+            if root.exists():
+                for group in root.iterdir():
+                    safe_path(root,group)
+                    if group.is_dir():
+                        for session in sessions:remove(root,group/session)
+        projections=self.dsh_home/'storages/session_projcache/sessions'
+        if projections.exists():
+            for session in sessions:
+                for candidate in projections.glob(session+'.json*'):remove(projections,candidate)
+        if operation['mode']=='erase':
+            with self.queue.connection(transaction=True) as db:
+                for row in rows:
+                    # Old draft snapshots are disposable; accepted original answers
+                    # are removed only when their recorded pool proof depends on this origin.
+                    db.execute("UPDATE evidence_events SET text='',raw_json='{}',related_ids_json='[]',eligible=0,state='erased' WHERE namespace=? AND session_id=? AND role='assistant' AND state='draft'",(row['session_namespace'],row['session_id']))
+                # Control replies are not native sessions, but carry the same proof marker.
+                for row in db.execute("SELECT id,raw_json FROM evidence_events WHERE role='assistant' AND state!='erased'").fetchall():
+                    raw=json.loads(row['raw_json']);marker=raw.get('_qqAgentEvidence',{}) if isinstance(raw,dict) else {}
+                    if any(p.get('namespace')==operation['namespace'] for p in marker.get('poolProof',[])):
+                        db.execute("UPDATE evidence_events SET text='',raw_json='{}',related_ids_json='[]',eligible=0,state='erased' WHERE id=?",(row['id'],))
 
 
 class LocalHyDeletionAdapter:

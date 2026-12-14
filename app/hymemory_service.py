@@ -18,6 +18,7 @@ from memory_outbox import Outbox
 from evidence_queue import EvidenceQueue
 from privacy_ledger import PrivacyLedger, PrivacyBlocked, evidence_ids
 from memory_lifecycle import MemoryLifecycle
+from shared_memory import SharedMemory
 from history_recall import HistoryRecall
 from memory_gateway import MemoryGateway, HyMemoryAdapter, normalize_memories, InvalidRetentionPayload
 from hindsight_adapter import HindsightAdapter
@@ -364,9 +365,14 @@ class Handler(BaseHTTPRequestHandler):
                 if lifecycle.ledger.state(user_id)['pending']:raise PrivacyBlocked('Deletion cleanup pending')
                 history=HistoryRecall(get_evidence_queue(),lifecycle.ledger)
                 gateway=get_gateway()
+                pool=SharedMemory(DATA,get_evidence_queue(),gateway)
                 if self.path=='/history/sources':
-                    self._json(200,dict(ok=True,**gateway.recall_sources(user_id,body.get('source_ids'))))
+                    result=pool.sources(body['identity'],body.get('source_ids')) if pool.enabled() else gateway.recall_sources(user_id,body.get('source_ids'))
+                    self._json(200,dict(ok=True,**result))
                 elif self.path=='/history/search':
+                    if pool.enabled():
+                        result=pool.history(body['identity'],body.get('query'),body.get('message_id'),from_time=body.get('from_time'),to_time=body.get('to_time'),actor_id=body.get('actor_id'))
+                        self._json(200,dict(ok=True,**result));return
                     semantic=[]
                     try:
                         semantic=gateway.recall(user_id,str(body.get('query') or '')[:600],limit=6)['memories']
@@ -374,7 +380,8 @@ class Handler(BaseHTTPRequestHandler):
                     result=gateway.recall_history(user_id,body.get('query'),current_message_id=body.get('message_id'),semantic=semantic,from_time=body.get('from_time'),to_time=body.get('to_time'),actor_id=body.get('actor_id'))
                     self._json(200,dict(ok=True,**result))
                 elif self.path=='/episodes/list':
-                    self._json(200,dict(ok=True,episodes=gateway.agreements(user_id)))
+                    result=pool.episodes(body['identity']) if pool.enabled() else dict(episodes=gateway.agreements(user_id))
+                    self._json(200,dict(ok=True,**result))
                 elif self.path=='/episodes/save':
                     sources=get_evidence_queue().sources_for_message(user_id,body.get('message_id'))
                     if len(sources)!=1:raise ValueError('Current original source required')
@@ -422,12 +429,14 @@ class Handler(BaseHTTPRequestHandler):
                 query = str(body.get('query') or '').strip()
                 if not query:
                     raise ValueError('query is required')
-                result = client.recall(user_id,query,limit=body.get('limit',8))
+                pool=SharedMemory(DATA,get_evidence_queue(),client)
+                result = pool.read(body['identity'],query,limit=body.get('limit',8)) if pool.enabled() else client.recall(user_id,query,limit=body.get('limit',8))
                 memories = result['memories']
                 audit('search', user_id, memories)
                 self._json(200, {'ok': True, **result})
             elif self.path == '/list':
-                result = client.list(user_id,limit=30)
+                pool=SharedMemory(DATA,get_evidence_queue(),client)
+                result = pool.read(body['identity'],limit=20) if pool.enabled() else client.list(user_id,limit=30)
                 self._json(200, {'ok': True, **result})
             elif self.path == '/add':
                 with _write_lock:

@@ -28,6 +28,7 @@ export function projectMemoryView(memories=[],{maxChars=9000}={}) {
     const user=all.findLast(s=>s.role==='user');
     const refs=[...new Set([primary?.id,user?.id].filter(Boolean))];
     return {id:String(m.id||'').slice(0,128),content:String(m.content||''),kind:m.channel||'world',
+      ...(m.origin_scope?{origin_scope:m.origin_scope}:{}),
       verification:m.meta?.legacy_summary?'legacy-unverified':all.length?'source-referenced':'unverified',
       refs,source_count:all.length};
   });

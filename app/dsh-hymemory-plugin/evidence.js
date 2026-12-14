@@ -19,6 +19,7 @@ import {recordMetric} from './metrics.js';
 import {groundedQQReply} from './tool-evidence.js';
 import {stripFinalChineseFullStop} from './voice.js';
 import {compactQQReply} from './reply-output.js';
+import {attachPoolProof,restorePoolProof} from './shared-memory.js';
 
 const trace = new AsyncLocalStorage();
 const EVIDENCE = Symbol.for('qqbot.evidence');
@@ -125,10 +126,10 @@ export class EvidenceStore {
       const directSourceIds=[...new Set(context.turnInboundIds || context.inboundIds || [])];
       if(directSourceIds.some(source=>typeof source!=='string'||!(context.inboundIds||[]).includes(source)))throw Error('EvidenceDirectSourcesInvalid');
       // Local journal metadata only; the original payload sent to QQ is unchanged.
-      const raw={...payload,_qqAgentEvidence:{schema:1,directSourceIds}};
+      const raw={...payload,_qqAgentEvidence:{schema:1,directSourceIds,...(context.poolProof?{poolProof:context.poolProof}:{})}};
       this.#insert({ id, identity, role: 'assistant', kind, state: 'prepared', text, raw,
         inboundIds: context.inboundIds || [], sessionId: context.sessionId || null,
-        eligible: context.eligible !== false && ['agent', 'group'].includes(context.kind) });
+        eligible: context.eligible !== false && !context.sharedDerived && ['agent', 'group'].includes(context.kind) });
       this.#db.prepare("INSERT INTO evidence_deliveries(event_id,state,at) VALUES(?,'prepared',?)").run(id, now());
     });
     return id;
@@ -202,6 +203,10 @@ async function archiveIncoming(ctx,next,appId) {
   catch { console.warn('[qq-evidence] incoming commit failed; Agent was not started'); throw Error('EvidenceIncomingUnavailable'); }
   context.abortSignal=ctx.signal;
   ctx.state.qqEvidence = context;
+  context.sendWebNotice=()=>{
+    const current=trace.getStore();
+    return trace.run({...current||context,kind:'progress',eligible:false},()=>ctx.bot.sendMarkdown(ctx.replyTarget,'我上网查一下'));
+  };
   observeTurn(identity,message);
   if (context.duplicate) return;
   store().inbox(context, 'processing');
@@ -224,6 +229,7 @@ export function bindQQEvidence(agent, context, sessionId, recalledSources = []) 
   const ids = context ? store().resolveUserSources(context.identity,[...history,...context.inboundIds,...recalledSources]).filter(id => !deleted.has(id)) : [];
   agent[EVIDENCE] = context ? { ...context, turnInboundIds: context.inboundIds, inboundIds: ids, kind: 'agent', sessionId } : { skip: true,abortSignal:qqInboundSignal() };
   agent[EVIDENCE].webEvidence={search:{attempts:0,successes:0},fetch:{attempts:0,successes:0}};
+  if(context){if(context.poolProof)attachPoolProof(agent[EVIDENCE],context.poolProof);else restorePoolProof(agent[EVIDENCE]);}
   agent[EVIDENCE].turnBudget=agent[QQ_TURN_BUDGET];
   if(context){
     const messages=store().platformIds(context.identity,context.inboundIds);
@@ -234,6 +240,7 @@ export function bindQQEvidence(agent, context, sessionId, recalledSources = []) 
   if (context) store().inbox(context, 'processing', sessionId);
 }
 export function withQQEvidence(agent, callback) { return trace.run(agent?.[EVIDENCE] || { skip: true }, callback); }
+export function attachCurrentPoolProof(proof){const context=trace.getStore();if(context?.identity)attachPoolProof(context,proof);}
 export function attachQQMemorySources(agent,sourceIds,expectedContext){
   const context=agent?.[EVIDENCE];
   if(!context||context!==expectedContext||context.kind!=='agent')throw Error('QQMemoryTurnChanged');
@@ -262,6 +269,7 @@ export function captureQQDraft(agent, event, sessionId) {
   if (event.type === 'assistant/message') {
     const message = event.data?.message;
     const text = (message?.content || []).filter(b => b.type === 'text').map(b => b.text || '').join('\n');
+    if(text)groundedQQReply(text,context);
     if (text) store().draft({ ...context, sessionId }, event.id || event.seq || message.id, text, message);
   }
   if (event.type === 'turn/end') store().inbox(context, event.data?.reason?.kind === 'error' ? 'failed' : 'finished', sessionId);
@@ -323,6 +331,7 @@ export function instrumentQQEvidence(bot, appId) {
       const payload = { ...options };
       if (payload.buffer) { payload.buffer = { bytes: payload.buffer.length, sha256: createHash('sha256').update(payload.buffer).digest('hex') }; }
       const text = typeof options.markdown?.content === 'string' ? options.markdown.content : typeof options.content === 'string' ? options.content : '';
+      if(method!=='sendMedia'&&!text.trim())return Promise.resolve();
       validateGroupMentionText(context?.identity||groupReplyContext(null,appId,options.target)?.identity,text);
       const queuedAt=performance.now();
       return limitGroupSend(groupReplyContext(context,appId,options.target),()=>{recordMetric('send_queue',{elapsedMs:performance.now()-queuedAt,status:'ok'});return dispatch(context, options.target, text, payload, method === 'sendMedia' ? 'media' : 'markdown',
@@ -336,16 +345,17 @@ export function instrumentQQEvidence(bot, appId) {
     const streamId = randomUUID(); let text = '', counter = 0, finished = false;
     return {
       update: async fullText => {
-        text = compactQQReply(groundedQQReply(fullText,context),context);
+        text = fullText;
         if(context)store().draft(context, `${streamId}:${++counter}`, text, { streamId, text }, 'stream_snapshot');
-        return session.update(text);
+        if(!['agent','group'].includes(context?.kind))return session.update(text);
       },
       complete: async () => {
         if (finished) return session.complete();
         finished = true;
-        const finalText = ['agent', 'group', 'background'].includes(context?.kind) ? stripFinalChineseFullStop(text) : text;
+        const finalText = ['agent', 'group', 'background'].includes(context?.kind) ? stripFinalChineseFullStop(compactQQReply(groundedQQReply(text,context),context)) : text;
+        if(!finalText.trim()){session.cancel?.();return;}
         return limitGroupSend(groupReplyContext(context,appId,options.target),()=>dispatch(context, options.target, finalText, { streamId, target: options.target, text: finalText }, 'stream', () => trace.run({...context,sending:true},async()=>{
-          if (finalText !== text && typeof session.update === 'function') await session.update(finalText);
+          if (typeof session.update === 'function') await session.update(finalText);
           return session.complete();
         })),()=>{assertPrivacyContext(context);context?.deliveryCheck?.();});
       },

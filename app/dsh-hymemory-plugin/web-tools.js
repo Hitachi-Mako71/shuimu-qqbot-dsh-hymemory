@@ -2,6 +2,15 @@ import {WEB_QUERY_POLICY} from './query-policy.js';
 import {assertPrivacyContext,privacyState} from './privacy.js';
 
 const IDENTITY=Symbol.for('qqbot.identity'),EVIDENCE=Symbol.for('qqbot.evidence');
+export async function notifyWebLookup(exec){
+ if(!['web_search','web_fetch'].includes(exec.name)||!exec.agent?.[IDENTITY]||exec.agent[Symbol.for('qqbot.history.readonly')])return;
+ exec.signal?.throwIfAborted();
+ const context=exec.agent[EVIDENCE];
+ if(!context||context.webNoticeSent||typeof context.sendWebNotice!=='function')return;
+ context.webNoticeSent=true;
+ try{await context.sendWebNotice();}catch(error){if(exec.signal?.aborted)throw error;console.warn('[qq-web] lookup notice delivery unavailable');}
+ exec.signal?.throwIfAborted();
+}
 const redirects=new Set([301,302,303,307,308]);
 function webError(code,message){return Object.assign(new Error(message),{name:'WebError',code});}
 function publicUrl(input){
@@ -44,6 +53,7 @@ export async function fetchPublicRedirects(provider,url,signal,options={}){
 
 export function installQQWebTools(ctx){
   ctx.on('tools/execute',async(exec,next)=>{
+    await notifyWebLookup(exec);
     const result=await next();
     if(!exec.agent?.[IDENTITY]||exec.name!=='web_fetch'||!result.isError||result.error?.info?.code!=='WEB_REDIRECT_BLOCKED')return result;
     if(exec.agent[Symbol.for('qqbot.history.readonly')])return result;
